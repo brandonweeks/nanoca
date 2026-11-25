@@ -3,7 +3,10 @@ package inprocess
 import (
 	"context"
 	"crypto"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"errors"
 	"fmt"
@@ -46,8 +49,18 @@ func New(signer crypto.Signer, issuerCert *x509.Certificate, rest ...*x509.Certi
 	}, nil
 }
 
-// IssueCertificate creates a certificate from CSR and device information
+// IssueCertificate creates a certificate from CSR and device information.
+//
+// With no deviceInfos, an order on an unattested-only CA (see
+// nanoca.UnattestedAuthorizer), the certificate names no device and the CSR
+// key must pass checkUnattestedKey.
 func (i *Issuer) IssueCertificate(_ context.Context, csr *x509.CertificateRequest, deviceInfos []*nanoca.DeviceInfo) (*nanoca.Certificate, error) {
+	if len(deviceInfos) == 0 {
+		if err := checkUnattestedKey(csr.PublicKey); err != nil {
+			return nil, err
+		}
+	}
+
 	now := time.Now()
 	template := &x509.Certificate{
 		Subject:               csr.Subject,
@@ -83,4 +96,21 @@ func (i *Issuer) IssueCertificate(_ context.Context, csr *x509.CertificateReques
 		SerialNumber: x509Cert.SerialNumber.String(),
 		ChainRaw:     i.chainRaw,
 	}, nil
+}
+
+// checkUnattestedKey holds a CSR key that no attestation vouches for to a
+// minimum strength: ECDSA P-256, P-384 or P-521, or RSA of at least 2048
+// bits. The error is badCSR, so the order stays ready for a stronger key.
+func checkUnattestedKey(pub crypto.PublicKey) error {
+	switch k := pub.(type) {
+	case *ecdsa.PublicKey:
+		if k.Curve == elliptic.P256() || k.Curve == elliptic.P384() || k.Curve == elliptic.P521() {
+			return nil
+		}
+	case *rsa.PublicKey:
+		if k.N.BitLen() >= 2048 {
+			return nil
+		}
+	}
+	return nanoca.BadCSR("CSR key must be ECDSA P-256 or stronger, or RSA of at least 2048 bits, for a device without attestation")
 }

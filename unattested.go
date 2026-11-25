@@ -2,10 +2,6 @@ package nanoca
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rsa"
-	"crypto/x509"
 	"fmt"
 	"time"
 )
@@ -31,22 +27,4 @@ func (ca *CA) decideUnattested(ctx context.Context, challenge *Challenge, authz 
 		return nil, Unauthorized("Device not authorized for certificate issuance")
 	}
 	return func(c *Challenge) { c.settleValidUnattested(time.Now()) }, nil
-}
-
-// checkCSRKeyUnattested holds the CSR key of an unattested order to a
-// minimum strength, since no attestation vouches for it: ECDSA P-256, P-384
-// or P-521, or RSA of at least 2048 bits. Like checkCSRKeyAttested it
-// returns badCSR, so the order stays ready for a stronger key.
-func checkCSRKeyUnattested(csr *x509.CertificateRequest) error {
-	switch k := csr.PublicKey.(type) {
-	case *ecdsa.PublicKey:
-		if k.Curve == elliptic.P256() || k.Curve == elliptic.P384() || k.Curve == elliptic.P521() {
-			return nil
-		}
-	case *rsa.PublicKey:
-		if k.N.BitLen() >= 2048 {
-			return nil
-		}
-	}
-	return BadCSR("CSR key must be ECDSA P-256 or stronger, or RSA of at least 2048 bits, for a device without attestation")
 }

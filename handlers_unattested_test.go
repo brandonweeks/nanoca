@@ -56,6 +56,7 @@ func (g *unattestedGate) recorded() []nanoca.UnattestedRequest {
 func newUnattestedServer(t *testing.T, gate nanoca.UnattestedAuthorizer, cfg testServerConfig) *acme.Client {
 	t.Helper()
 	cfg.opts = append(cfg.opts, nanoca.WithUnattestedAuthorizer(gate))
+	cfg.noVerifiers = true
 	ts, _ := newTestServer(t, cfg)
 	return newACMEClient(t, ts)
 }
@@ -191,14 +192,19 @@ func TestUnattestedWithoutGateKeepsUpstreamError(t *testing.T) {
 	}
 }
 
-func TestAttestedAnswerIgnoresGate(t *testing.T) {
+// An unattested-only CA has no verifiers, so an answer that carries an
+// attestation is refused without failing the challenge or asking the gate.
+func TestUnattestedCARefusesAttestation(t *testing.T) {
 	t.Parallel()
 	gate := &unattestedGate{}
 	client := newUnattestedServer(t, gate, testServerConfig{})
 
 	_, chal := pendingChallenge(t, client)
-	if err := submitAttObj(t, client, chal, nullAttObj(t)); err != nil {
-		t.Fatalf("Accept() error = %v", err)
+	if err := submitAttObj(t, client, chal, nullAttObj(t)); !isProblem(err, ":malformed") {
+		t.Fatalf("Accept() error = %v, want malformed", err)
+	}
+	if got := challengeStatus(t, client, chal); got != acme.StatusPending {
+		t.Errorf("challenge status = %q, want %q", got, acme.StatusPending)
 	}
 	if calls := gate.recorded(); len(calls) != 0 {
 		t.Errorf("gate called %d times for an attested answer", len(calls))
@@ -281,7 +287,7 @@ func TestUnattestedReclaimedAfterLapsedLease(t *testing.T) {
 func TestUnattestedMarkerNotOnWire(t *testing.T) {
 	t.Parallel()
 	gate := &unattestedGate{allow: map[string]bool{"vm-token-1": true}}
-	ts, _ := newTestServer(t, testServerConfig{opts: []nanoca.Option{nanoca.WithUnattestedAuthorizer(gate)}})
+	ts, _ := newTestServer(t, testServerConfig{noVerifiers: true, opts: []nanoca.Option{nanoca.WithUnattestedAuthorizer(gate)}})
 	client := newACMEClient(t, ts)
 
 	order, chal := unattestedChallenge(t, client, "vm-token-1")
@@ -296,29 +302,6 @@ func TestUnattestedMarkerNotOnWire(t *testing.T) {
 		if bytes.Contains(body, []byte("unattested")) {
 			t.Errorf("%s on the wire carries the stored marker: %s", u, body)
 		}
-	}
-}
-
-// liarVerifier accepts any statement and claims the device is unattested,
-// which only nanoca may say.
-type liarVerifier struct{}
-
-func (liarVerifier) Format() string { return "liar" }
-
-func (liarVerifier) Verify(context.Context, nanoca.AttestationStatement, []byte) (*nanoca.DeviceInfo, error) {
-	return &nanoca.DeviceInfo{PublicKey: testDeviceKey.Public(), Unattested: true}, nil
-}
-
-func TestVerifierCannotClaimUnattested(t *testing.T) {
-	t.Parallel()
-	client := newUnattestedServer(t, &unattestedGate{}, testServerConfig{verifiers: []nanoca.AttestationVerifier{liarVerifier{}}})
-
-	_, chal := pendingChallenge(t, client)
-	if err := submitAttObj(t, client, chal, attObjFor(t, "liar")); err == nil {
-		t.Fatal("Accept() succeeded for a verifier claiming an unattested device")
-	}
-	if got := challengeStatus(t, client, chal); got != acme.StatusInvalid {
-		t.Errorf("challenge status = %q, want %q", got, acme.StatusInvalid)
 	}
 }
 
@@ -424,6 +407,27 @@ func TestUnattestedOrderIssues(t *testing.T) {
 	}
 }
 
+// The issuer of an unattested order is told of no device.
+func TestUnattestedOrderIssuesWithNoDeviceInfo(t *testing.T) {
+	t.Parallel()
+	issuer := &deviceInfoRecordingIssuer{}
+	client := newUnattestedServer(t, &unattestedGate{allow: map[string]bool{"vm-token-1": true}}, testServerConfig{issuer: issuer})
+
+	order, chal := unattestedChallenge(t, client, "vm-token-1")
+	if err := submitEmpty(t, client, chal); err != nil {
+		t.Fatalf("Accept() error = %v", err)
+	}
+	if _, err := finalize(t, client, order, testDeviceKey); err != nil {
+		t.Fatalf("finalize error = %v", err)
+	}
+	issuer.mu.Lock()
+	defer issuer.mu.Unlock()
+	if len(issuer.counts) != 1 || issuer.counts[0] != 0 {
+		t.Errorf("device infos per issuance = %v, want [0]", issuer.counts)
+	}
+}
+
+// The floor is the in-process issuer's, which the test server uses.
 func TestUnattestedKeyFloor(t *testing.T) {
 	t.Parallel()
 	ecKey := func(c elliptic.Curve) crypto.Signer {
@@ -499,38 +503,6 @@ func TestUnattestedTwoIdentifiersIssueOnce(t *testing.T) {
 	}
 	if _, err := finalize(t, client, order, testDeviceKey); err != nil {
 		t.Fatalf("finalize error = %v", err)
-	}
-}
-
-func TestMixedOrderRejected(t *testing.T) {
-	t.Parallel()
-	client := newUnattestedServer(t, &unattestedGate{allow: map[string]bool{"vm-token-1": true}}, testServerConfig{})
-
-	order, err := client.AuthorizeOrder(t.Context(), []acme.AuthzID{{Type: "permanent-identifier", Value: testDeviceSerial}, {Type: "permanent-identifier", Value: "vm-token-1"}})
-	if err != nil {
-		t.Fatalf("AuthorizeOrder() error = %v", err)
-	}
-	for i, u := range order.AuthzURLs {
-		authz, err := client.GetAuthorization(t.Context(), u)
-		if err != nil {
-			t.Fatalf("GetAuthorization() error = %v", err)
-		}
-		if i == 0 {
-			err = submitAttObj(t, client, authz.Challenges[0], nullAttObj(t))
-		} else {
-			err = submitEmpty(t, client, authz.Challenges[0])
-		}
-		if err != nil {
-			t.Fatalf("Accept(%s) error = %v", authz.Identifier.Value, err)
-		}
-	}
-
-	if _, err := finalize(t, client, order, testDeviceKey); !isProblem(err, ":unauthorized") {
-		t.Fatalf("finalize of a mixed order: error = %v, want unauthorized", err)
-	}
-	got, err := client.GetOrder(t.Context(), order.URI)
-	if err != nil || got.Status != acme.StatusInvalid {
-		t.Errorf("mixed order after finalize = %+v, %v; want invalid", got, err)
 	}
 }
 

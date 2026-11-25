@@ -218,6 +218,9 @@ type testServerConfig struct {
 	storage    nanoca.Storage
 	opts       []nanoca.Option
 	verifiers  []nanoca.AttestationVerifier
+	// noVerifiers leaves out the null verifier registered by default, for
+	// an unattested-only CA.
+	noVerifiers bool
 }
 
 func newTestServer(t *testing.T, cfg testServerConfig) (*httptest.Server, *nanoca.CA) {
@@ -308,7 +311,10 @@ func newTestServer(t *testing.T, cfg testServerConfig) (*httptest.Server, *nanoc
 		observer = &mockIssuanceObserver{}
 	}
 
-	opts := []nanoca.Option{nanoca.WithObserver(observer), nanoca.WithVerifier(null.New())}
+	opts := []nanoca.Option{nanoca.WithObserver(observer)}
+	if !cfg.noVerifiers {
+		opts = append(opts, nanoca.WithVerifier(null.New()))
+	}
 	for _, v := range cfg.verifiers {
 		opts = append(opts, nanoca.WithVerifier(v))
 	}

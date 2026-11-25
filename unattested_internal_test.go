@@ -5,8 +5,7 @@ import (
 	"errors"
 	"log/slog"
 	"testing"
-
-	"github.com/fxamacker/cbor/v2"
+	"time"
 )
 
 type yesGate struct{}
@@ -15,53 +14,60 @@ func (yesGate) AuthorizeUnattested(context.Context, UnattestedRequest) (bool, er
 	return true, nil
 }
 
+// unattestedOrder stores an order whose one authorization was validated
+// without attestation, and returns a CA over that storage.
+func unattestedOrder(t *testing.T, gate UnattestedAuthorizer) (*CA, *Order) {
+	t.Helper()
+	ca := &CA{logger: slog.New(slog.DiscardHandler), storage: newStorageMachine(NewMemoryStorage()), unattested: gate}
+
+	now := time.Now()
+	expires := now.Add(time.Hour)
+	if err := ca.storage.CreateAccount(t.Context(), &Account{ID: "acct", Status: "valid", KeyThumbprint: "thumb", CreatedAt: now}); err != nil {
+		t.Fatalf("CreateAccount() error = %v", err)
+	}
+	order := &Order{ID: "order", AccountID: "acct", Status: OrderStatusReady, Expires: &expires, AuthorizationIDs: []string{"authz"}, CreatedAt: now}
+	authz := &Authorization{
+		ID:           "authz",
+		Status:       AuthzStatusValid,
+		Expires:      &expires,
+		Identifier:   Identifier{Type: IdentifierTypePermanentIdentifier, Value: "token"},
+		ChallengeIDs: []string{"chal"},
+		AccountID:    "acct",
+		OrderID:      "order",
+		CreatedAt:    now,
+	}
+	challenge := &Challenge{ID: "chal", AuthzID: "authz", Type: ChallengeTypeDeviceAttest01, Token: "tok", CreatedAt: now}
+	challenge.settleValidUnattested(now)
+	if err := ca.storage.CreateOrder(t.Context(), order, []*Authorization{authz}, []*Challenge{challenge}); err != nil {
+		t.Fatalf("CreateOrder() error = %v", err)
+	}
+	return ca, order
+}
+
 // A stored unattested challenge on an instance without the gate is this
 // instance's configuration, like a missing verifier, so finalize stays
-// retriable.
-func TestExtractUnattestedWithoutGateIsRetriable(t *testing.T) {
+// retriable rather than issuing a certificate that names no device from an
+// attesting CA.
+func TestUnattestedOrderWithoutGateIsRetriable(t *testing.T) {
 	t.Parallel()
-	ca := &CA{logger: slog.New(slog.DiscardHandler)}
-	_, err := ca.extractDeviceInfoFromChallenge(t.Context(), &Challenge{Status: ChallengeStatusValid, Unattested: true})
+	ca, order := unattestedOrder(t, nil)
+	_, err := ca.deviceInfosForOrder(t.Context(), order)
 	if err == nil {
-		t.Fatal("extractDeviceInfoFromChallenge() succeeded without the gate")
+		t.Fatal("deviceInfosForOrder() succeeded without the gate")
 	}
 	if _, ok := errors.AsType[*Problem](err); ok {
 		t.Errorf("error = %v is a problem, which failOrder treats as terminal", err)
 	}
 }
 
-func TestExtractUnattestedWithGate(t *testing.T) {
+func TestUnattestedOrderWithGateYieldsNoDevice(t *testing.T) {
 	t.Parallel()
-	ca := &CA{logger: slog.New(slog.DiscardHandler), unattested: yesGate{}}
-	got, err := ca.extractDeviceInfoFromChallenge(t.Context(), &Challenge{Status: ChallengeStatusValid, Unattested: true})
+	ca, order := unattestedOrder(t, yesGate{})
+	got, err := ca.deviceInfosForOrder(t.Context(), order)
 	if err != nil {
-		t.Fatalf("extractDeviceInfoFromChallenge() error = %v", err)
+		t.Fatalf("deviceInfosForOrder() error = %v", err)
 	}
-	if got == nil || !got.Unattested || got.PublicKey != nil || got.PermanentIdentifier != nil || got.HardwareModule != nil {
-		t.Errorf("DeviceInfo = %+v, want only Unattested", got)
-	}
-}
-
-type claimsUnattestedVerifier struct{}
-
-func (claimsUnattestedVerifier) Format() string { return "claims" }
-
-func (claimsUnattestedVerifier) Verify(context.Context, AttestationStatement, []byte) (*DeviceInfo, error) {
-	return &DeviceInfo{Unattested: true}, nil
-}
-
-func TestReverifyRejectsUnattestedClaim(t *testing.T) {
-	t.Parallel()
-	att, err := cbor.Marshal(AttestationObject{Format: "claims", AttStmt: map[string]any{}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca := &CA{logger: slog.New(slog.DiscardHandler), verifiers: map[string]AttestationVerifier{"claims": claimsUnattestedVerifier{}}}
-	_, err = ca.extractDeviceInfoFromChallenge(t.Context(), &Challenge{Status: ChallengeStatusValid, Attestation: att})
-	if err == nil {
-		t.Fatal("re-verification accepted a verifier claiming an unattested device")
-	}
-	if _, ok := errors.AsType[*Problem](err); ok {
-		t.Errorf("error = %v is a problem; a re-verification failure stays retriable", err)
+	if len(got) != 0 {
+		t.Errorf("deviceInfosForOrder() = %+v, want no devices", got)
 	}
 }

@@ -49,8 +49,12 @@ func WithVerifier(v AttestationVerifier) Option {
 	}
 }
 
-// WithUnattestedAuthorizer sets the UnattestedAuthorizer that decides
-// device-attest-01 answers carrying no attestation object.
+// WithUnattestedAuthorizer makes the CA an unattested-only instance: the
+// UnattestedAuthorizer decides device-attest-01 answers carrying no
+// attestation object, and no other answer is accepted. Such a CA takes no
+// attestation verifiers, and New rejects the combination, so a device that
+// can attest is served by a separate CA and cannot fall back to this one.
+// The Authorizer passed to New is never called.
 func WithUnattestedAuthorizer(a UnattestedAuthorizer) Option {
 	return func(ca *CA) {
 		ca.unattested = a
@@ -117,7 +121,12 @@ func New(logger *slog.Logger, issuer CertificateIssuer, authorizer Authorizer, s
 		opt(ca)
 	}
 
-	if len(ca.verifiers) == 0 {
+	switch {
+	case ca.unattested != nil && len(ca.verifiers) > 0:
+		// Sharing a CA would let any client that can attest answer without
+		// an attestation instead, past the Authorizer.
+		return nil, errors.New("an UnattestedAuthorizer cannot be combined with attestation verifiers; use a separate CA for devices that cannot attest")
+	case ca.unattested == nil && len(ca.verifiers) == 0:
 		return nil, errors.New("at least one attestation verifier must be registered")
 	}
 

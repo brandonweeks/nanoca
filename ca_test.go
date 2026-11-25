@@ -65,6 +65,28 @@ func TestNewValidation(t *testing.T) {
 	}
 }
 
+type stubGate struct{}
+
+func (stubGate) AuthorizeUnattested(context.Context, nanoca.UnattestedRequest) (bool, error) {
+	return false, nil
+}
+
+// An unattested-only CA needs no verifier and may not have one: sharing a
+// CA would let a device that can attest answer without an attestation.
+func TestNewUnattestedIsExclusive(t *testing.T) {
+	t.Parallel()
+
+	logger := slog.New(slog.DiscardHandler)
+	gate := nanoca.WithUnattestedAuthorizer(stubGate{})
+
+	if _, err := nanoca.New(logger, stubIssuer{}, nullauthorizer.New(), newTestStorage(t), "https://ca.example", gate); err != nil {
+		t.Errorf("New() with only the gate: error = %v", err)
+	}
+	if _, err := nanoca.New(logger, stubIssuer{}, nullauthorizer.New(), newTestStorage(t), "https://ca.example", gate, nanoca.WithVerifier(null.New())); err == nil {
+		t.Error("New() with the gate and a verifier: error = nil, want error")
+	}
+}
+
 // A nonpositive lease makes every reservation expired at birth: concurrent
 // finalizes each reclaim the other's reservation and both sign, silently
 // voiding the exclusivity the reservation exists to provide.
