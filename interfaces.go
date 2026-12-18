@@ -57,21 +57,23 @@ type UnattestedRequest struct {
 // Attest, which Apple lists as iPhone, iPad and Apple TV with an A10X
 // Fusion or earlier, and T2 Macs. The client offers no other challenge
 // type. Admitting these answers is server policy outside
-// draft-ietf-acme-device-attest-10 Section 5; without an
-// UnattestedAuthorizer, nanoca rejects them as malformed.
+// draft-ietf-acme-device-attest-10 Section 5.
 //
-// It is only consulted for a permanent-identifier. The Authorizer is never
-// called for these answers, so with this option set, any client that
-// answers without an attestation is judged by the UnattestedAuthorizer
-// alone, including a device that could have attested. It is the whole
+// A CA with an UnattestedAuthorizer serves only such devices: it takes no
+// attestation verifiers, rejects an answer that carries an attestation, and
+// never calls its Authorizer. Run it beside the attesting CA as a separate
+// instance with its own prefix, storage and issuing CA, and have the MDM
+// send its directory only to devices that cannot attest. The attesting CA
+// keeps rejecting these answers as malformed, so a device that can attest
+// cannot choose not to.
+//
+// It is only consulted for a permanent-identifier, and it is the whole
 // security boundary for these certificates, which certify the CSR key and
 // name no device. Treat the identifier as a one-time secret, never a
 // serial number.
 //
 // Each authorization is decided on its own, so an order with two
-// identifiers spends two one-time credentials for one certificate, and an
-// order refused at finalize, such as one mixing attested and unattested
-// authorizations, has already spent its credentials.
+// identifiers spends two one-time credentials for one certificate.
 //
 // It may be called again for the same ChallengeID, when a retry reclaims a
 // validation whose reservation lapsed, and must give the same answer: a

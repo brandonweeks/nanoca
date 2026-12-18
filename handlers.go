@@ -898,10 +898,10 @@ func (ca *CA) handleChallengeResponse(ctx context.Context, w http.ResponseWriter
 	}
 
 	if challengeResp.AttObj == "" {
-		// Apple's client answers without an attestation object when its
-		// payload has Attest false. Only an UnattestedAuthorizer may admit
-		// such an answer, and only for a permanent-identifier, the type
-		// that client orders.
+		// Apple's client answers without an attestation object when the
+		// device has none to give. Only a CA dedicated to such devices,
+		// one with an UnattestedAuthorizer, may admit that answer, and
+		// only for a permanent-identifier, the type that client orders.
 		if ca.unattested != nil && authz.Identifier.Type == IdentifierTypePermanentIdentifier {
 			ca.validateChallenge(ctx, w, challenge, authz, func() (func(*Challenge), error) {
 				return ca.decideUnattested(ctx, challenge, authz)
@@ -955,10 +955,7 @@ func (ca *CA) handleChallengeResponse(ctx context.Context, w http.ResponseWriter
 		// key. Finalize builds the certificate SANs from the DeviceInfo and
 		// rejects a CSR for any other key. If the challenge became valid
 		// here, the order could never finalize.
-		//
-		// Only nanoca marks a device unattested. A verifier that claims one
-		// would have finalize skip the attested-key match.
-		if deviceInfo == nil || deviceInfo.PublicKey == nil || deviceInfo.Unattested {
+		if deviceInfo == nil || deviceInfo.PublicKey == nil {
 			ca.logger.ErrorContext(ctx, "Attestation verifier returned no device identity or key", "challenge_id", challenge.ID, "format", attObj.Format)
 			return nil, Unauthorized("Attestation yielded no device identity or key")
 		}
@@ -1324,16 +1321,10 @@ func (ca *CA) issueForOrder(ctx context.Context, order *Order, csr *x509.Certifi
 		return nil, nil, ca.failOrder(ctx, order.ID, token, err)
 	}
 
-	// deviceInfosForOrder yields either attested devices or a single
-	// unattested one, never both.
-	var keyErr error
-	if deviceInfos[0].Unattested {
-		keyErr = checkCSRKeyUnattested(csr)
-	} else {
-		keyErr = checkCSRKeyAttested(csr, deviceInfos)
-	}
-	if keyErr != nil {
-		return nil, nil, ca.failOrder(ctx, order.ID, token, keyErr)
+	// An unattested order has no devices and so no attested key to match:
+	// the issuer certifies the CSR key and owns the policy for it.
+	if err := checkCSRKeyAttested(csr, deviceInfos); err != nil {
+		return nil, nil, ca.failOrder(ctx, order.ID, token, err)
 	}
 
 	cert, err := ca.certificateIssuer.IssueCertificate(ctx, csr, deviceInfos)
@@ -1413,12 +1404,14 @@ func (ca *CA) failOrder(ctx context.Context, orderID, token string, err error) e
 // Each result carries every identity the attestation proved. A device the
 // order attests more than once is returned once.
 //
-// An authorization the UnattestedAuthorizer validated yields a DeviceInfo
-// with only Unattested set, and every such authorization in an order counts
-// as the same device. An order that mixes those with attested ones is
-// refused: nothing ties the unattested identifiers to the attested device.
+// An authorization the UnattestedAuthorizer validated proves no device and
+// yields none, so the result for an order on an unattested-only CA is empty.
+// An instance without the UnattestedAuthorizer refuses such an
+// authorization: that is this instance's configuration, so the error is
+// plain and the order stays retriable.
 func (ca *CA) deviceInfosForOrder(ctx context.Context, order *Order) ([]*DeviceInfo, error) {
 	var deviceInfos []*DeviceInfo
+	var unattested bool
 	for _, authzID := range order.AuthorizationIDs {
 		authz, err := ca.storage.GetAuthorization(ctx, authzID)
 		if err != nil {
@@ -1444,6 +1437,13 @@ func (ca *CA) deviceInfosForOrder(ctx context.Context, order *Order) ([]*DeviceI
 			if challenge.Status != ChallengeStatusValid {
 				continue
 			}
+			if challenge.Unattested {
+				if ca.unattested == nil {
+					return nil, errors.New("challenge was validated without attestation but no UnattestedAuthorizer is configured")
+				}
+				unattested = true
+				break
+			}
 			deviceInfo, err := ca.extractDeviceInfoFromChallenge(ctx, challenge)
 			if err != nil {
 				return nil, fmt.Errorf("failed to extract device info: %w", err)
@@ -1457,20 +1457,14 @@ func (ca *CA) deviceInfosForOrder(ctx context.Context, order *Order) ([]*DeviceI
 			break
 		}
 	}
-	if len(deviceInfos) == 0 {
-		return nil, errors.New("no valid authorization yields a device")
-	}
-	if len(deviceInfos) > 1 && slices.ContainsFunc(deviceInfos, func(d *DeviceInfo) bool { return d.Unattested }) {
-		return nil, Unauthorized("Order mixes authorizations with and without attestation")
+	if len(deviceInfos) == 0 && !unattested {
+		return nil, errors.New("no valid authorization yields an attested identity")
 	}
 	return deviceInfos, nil
 }
 
 // sameDevice reports whether d and o carry the same identities and key.
 func (d *DeviceInfo) sameDevice(o *DeviceInfo) bool {
-	if d.Unattested || o.Unattested {
-		return d.Unattested && o.Unattested
-	}
 	key, ok := d.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
 	if !ok || !key.Equal(o.PublicKey) {
 		return false
@@ -1490,19 +1484,7 @@ func (d *DeviceInfo) sameDevice(o *DeviceInfo) bool {
 // re-verification failure is environmental — the statement already passed
 // verification at challenge time — so both return plain errors that keep
 // the order retriable.
-//
-// A challenge the UnattestedAuthorizer validated has no attestation and
-// yields a DeviceInfo with only Unattested set. Without the authorizer
-// configured, that too is this instance's configuration and a plain error.
-// A verifier that claims an unattested device on re-verification fails the
-// same way it would at challenge time.
 func (ca *CA) extractDeviceInfoFromChallenge(ctx context.Context, challenge *Challenge) (*DeviceInfo, error) {
-	if challenge.Unattested {
-		if ca.unattested == nil {
-			return nil, errors.New("challenge was validated without attestation but no UnattestedAuthorizer is configured")
-		}
-		return &DeviceInfo{Unattested: true}, nil
-	}
 	if len(challenge.Attestation) == 0 {
 		return nil, Unauthorized("No attestation recorded for challenge")
 	}
@@ -1525,9 +1507,6 @@ func (ca *CA) extractDeviceInfoFromChallenge(ctx context.Context, challenge *Cha
 	deviceInfo, err := verifier.Verify(ctx, stmt, []byte(challenge.Token))
 	if err != nil {
 		return nil, fmt.Errorf("failed to re-verify attestation: %w", err)
-	}
-	if deviceInfo != nil && deviceInfo.Unattested {
-		return nil, fmt.Errorf("verifier for format %q claimed an unattested device", attObj.Format)
 	}
 
 	return deviceInfo, nil

@@ -26,10 +26,6 @@ type DeviceInfo struct {
 	PublicKey           crypto.PublicKey
 	PermanentIdentifier *PermanentIdentifier
 	HardwareModule      *HardwareModule
-	// Unattested marks a device the UnattestedAuthorizer admitted: no key
-	// or identity was attested, so PublicKey and the identities are nil.
-	// Only nanoca sets it; a verifier that does fails.
-	Unattested bool
 }
 
 // PermanentIdentifier represents a permanent-identifier as defined in RFC 4043.
@@ -387,8 +383,10 @@ type FinalizeRequest struct {
 
 type CertificateIssuer interface {
 	// The deviceInfos slice contains attestation-derived device information.
-	// An entry with Unattested set (see UnattestedAuthorizer) has no
-	// PublicKey and no identity; certify the CSR key and name no device.
+	// It is empty for an order on an unattested-only CA (see
+	// UnattestedAuthorizer): nothing vouches for the CSR key or names a
+	// device, so the issuer certifies the CSR key, names no device, and
+	// decides which keys it accepts.
 	//
 	// An error that is (or wraps) a *Problem is returned to the client
 	// verbatim: BadCSR rejects the CSR but leaves the order ready for an

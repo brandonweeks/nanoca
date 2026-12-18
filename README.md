@@ -50,18 +50,31 @@ or earlier that still run iPadOS or tvOS 16 or later. The client orders
 the payload's `ClientIdentifier` as a `permanent-identifier` either way.
 By default nanoca rejects that answer as malformed.
 
-`nanoca.WithUnattestedAuthorizer` lets your code decide those answers.
-Nothing is attested and the `Authorizer` is never called for them, so with
-this option set, any client that answers without an attestation is judged
-by your code alone, including a device that could have attested. It is the
-whole security boundary for these certificates: treat the identifier as a
-one-time secret, never a serial number.
+`nanoca.WithUnattestedAuthorizer` makes a CA that serves only those
+devices: your code decides each answer, and the CA takes no attestation
+verifiers, rejects any answer that carries an attestation, and never calls
+its `Authorizer`. Run it as a second `CA` beside the attesting one, with its
+own prefix, storage and issuer, and have your MDM send that directory URL
+only to devices that cannot attest. The attesting CA is unchanged, so a
+device that can attest cannot skip attestation there.
 
-An admitted device gets a certificate for its CSR key that names no
-device, and the key must be ECDSA P-256 or stronger, or RSA of at least
-2048 bits. Such a certificate looks like any other without a device SAN,
-so issue it from a separate CA if relying parties need to tell them apart;
-issuers see `DeviceInfo.Unattested`.
+```go
+unattested, err := nanoca.New(logger, unattestedIssuer, authorizer, unattestedStorage, baseURL,
+	nanoca.WithPrefix("/unattested"),
+	nanoca.WithUnattestedAuthorizer(gate),
+)
+mux.Handle("/unattested/", unattested.Handler())
+```
+
+Your `UnattestedAuthorizer` is the whole security boundary for these
+certificates: treat the identifier as a one-time secret, never a serial
+number.
+
+An admitted device gets a certificate for its CSR key that names no device.
+The issuer is called with no device information and decides which keys it
+accepts; `issuers/inprocess` requires ECDSA P-256 or stronger, or RSA of at
+least 2048 bits. Give this CA its own issuing certificate so relying parties
+can tell these certificates from attested ones.
 
 [`examples/unattested`](examples/unattested) has a one-time-token gate to
 copy.
