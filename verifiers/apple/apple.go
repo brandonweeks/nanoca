@@ -137,10 +137,10 @@ func (a *AttestationVerifier) verifyCertificateChain(certChain []*x509.Certifica
 	if len(certChain) == 0 {
 		return errors.New("empty certificate chain")
 	}
-	leafCert := certChain[0]
+	leafCert := certChain[0] //nolint:gosec // length checked above
 
 	intermediates := x509.NewCertPool()
-	for _, cert := range certChain[1:] {
+	for _, cert := range certChain[1:] { //nolint:gosec // length checked above
 		intermediates.AddCert(cert)
 	}
 
